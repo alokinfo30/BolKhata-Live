@@ -81,6 +81,7 @@ interface CounterWorkspaceProps {
   liveTranscripts: TranscriptMessage[];
   persistedTranscripts: PersistedVoiceTranscript[];
   voiceError: string | null;
+  backendBridgeActive?: boolean;
   micUnavailable?: boolean;
   textOnlyMode?: boolean;
   audioInputs?: { deviceId: string; label: string }[];
@@ -275,6 +276,7 @@ export const CounterWorkspace: React.FC<CounterWorkspaceProps> = ({
   liveTranscripts,
   persistedTranscripts,
   voiceError,
+  backendBridgeActive = false,
   micUnavailable = false,
   textOnlyMode = false,
   audioInputs = [],
@@ -958,15 +960,27 @@ export const CounterWorkspace: React.FC<CounterWorkspaceProps> = ({
               />
             </div>
 
+            {isConnected && backendBridgeActive && (
+              <div className="px-3.5 py-2.5 rounded-lg border border-blue-200 bg-blue-50/70 text-xs text-blue-900 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Operational Command Bridge active — sales reports, delivery tracking, complaints,
+                  and store receipts execute live via Firestore while your remote backend catches up.
+                </span>
+                <span className="font-mono text-[11px] text-blue-700 shrink-0">
+                  Client Bridge Ready
+                </span>
+              </div>
+            )}
+
             {/* Persistent Scrollable Voice Transcript Feed with Quick Action Context Menu */}
             <div className="border border-slate-200 rounded-lg overflow-hidden bg-slate-50/50">
               <div className="px-4 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                 <span className="inline-flex items-center gap-1.5 font-medium text-slate-800">
                   <Clock className="w-3.5 h-3.5 text-slate-500" />
-                  Recent Voice Command Transcripts
+                  Today&apos;s Voice Command Transcripts
                 </span>
                 <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-                  Click item/amount or Quick Action · {persistedTranscripts.length} saved
+                  Auto-clears daily · {persistedTranscripts.length} today
                 </span>
               </div>
 
@@ -1701,11 +1715,11 @@ export const CounterWorkspace: React.FC<CounterWorkspaceProps> = ({
                   03. Agent Execution Trace
                 </h2>
                 <p className="text-xs text-slate-500 mt-1">
-                  Real-time tool orchestration and policy steps
+                  Today&apos;s real-time tool orchestration and policy steps (auto-clears daily)
                 </p>
               </div>
               <span className="font-mono text-xs text-slate-500 tabular-nums">
-                {traces.length} events
+                {traces.length} today
               </span>
             </div>
 

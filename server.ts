@@ -335,7 +335,11 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, hasApiKey: Boolean(GEMINI_API_KEY) });
+    res.json({
+      ok: true,
+      hasApiKey: Boolean(GEMINI_API_KEY),
+      capabilities: TOOL_DECLARATIONS.map((t) => t.name).filter(Boolean),
+    });
   });
 
   app.post(
@@ -700,7 +704,10 @@ Produce:
             },
             callbacks: {
               onopen: () => {
-                safeSend({ type: 'session_ready' });
+                safeSend({
+                  type: 'session_ready',
+                  capabilities: TOOL_DECLARATIONS.map((t) => t.name).filter(Boolean),
+                });
               },
               onmessage: (liveMsg: LiveServerMessage) => {
                 const sc = liveMsg.serverContent;

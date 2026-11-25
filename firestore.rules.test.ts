@@ -7,7 +7,7 @@ export interface DirtyDozenCase {
   id: number;
   name: string;
   collection: string;
-  operation: 'get' | 'list' | 'create' | 'update';
+  operation: 'get' | 'list' | 'create' | 'update' | 'delete';
   expected: 'PERMISSION_DENIED';
   description: string;
 }
@@ -145,6 +145,15 @@ export const DIRTY_DOZEN_TEST_CASES: DirtyDozenCase[] = [
     description:
       'Re-opening or editing a complaint once status == RESOLVED must fail.',
   },
+  {
+    id: 17,
+    name: 'Cross-Tenant Log Deletion Attack',
+    collection: 'voice_transcripts',
+    operation: 'delete',
+    expected: 'PERMISSION_DENIED',
+    description:
+      'Attempting to delete another store owner voice_transcripts or agent_traces document must fail.',
+  },
 ];
 
 import fs from 'fs';
@@ -157,8 +166,8 @@ describe('Firestore Security Rules — Dirty Dozen + Receipt/Notification Invari
     fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8')
   ) as { firestore: Record<string, unknown> };
 
-  it('defines all 16 adversarial security test vectors', () => {
-    expect(DIRTY_DOZEN_TEST_CASES).toHaveLength(16);
+  it('defines all 17 adversarial security test vectors', () => {
+    expect(DIRTY_DOZEN_TEST_CASES).toHaveLength(17);
     for (const tc of DIRTY_DOZEN_TEST_CASES) {
       expect(tc.expected).toBe('PERMISSION_DENIED');
     }
@@ -196,6 +205,8 @@ describe('Firestore Security Rules — Dirty Dozen + Receipt/Notification Invari
     expect(rulesText).toContain("existing().status == 'COMPLETED'");
     expect(rulesText).toContain("incoming().status == 'UNDONE'");
     expect(rulesText).toContain("existing().status != 'RESOLVED'");
+    expect(rulesText).toContain('allow delete: if isValidId(transcriptId) && isOwnerOfExisting();');
+    expect(rulesText).toContain('allow delete: if isValidId(traceId) && isOwnerOfExisting();');
   });
 
   it('covers every collection declared in firebase-blueprint.json with explicit match blocks', () => {

@@ -6,6 +6,7 @@
 3. **Referential Integrity**: On `transactions`, `approvals`, `receipts`, and `notifications` creation, the referenced `customer_id` document must exist and belong to `request.auth.uid`.
 4. **Terminal State Locking**: Once an `approvals` document transitions from `PENDING` to `APPROVED` or `REJECTED`, it cannot be mutated again. Once a `transactions` document transitions to `UNDONE`, it cannot be reverted or re-modified. Once a `receipts` document is `VOIDED`, it cannot be mutated again. Once a `notifications` document leaves `DISPATCHED` (`DELIVERED` or `FAILED`), it cannot be mutated again. Once a `complaints` document transitions to `RESOLVED`, it cannot be mutated again.
 5. **Temporal Integrity & Bounded Payloads**: `createdAt` and `updatedAt` must equal `request.time`. All strings, arrays (`aliases.size() <= 10`), and document IDs (`^[a-zA-Z0-9_\-]+$`, max 128 chars) are strictly bounded.
+6. **Daily Log Retention Cleanup**: `voice_transcripts` and `agent_traces` remain immutable (`allow update: if false`) and allow `delete` strictly for the verified owner (`isValidId(id) && isOwnerOfExisting()`) so previous days' logs are automatically purged at daily rollover while financial/ledger collections remain strictly non-deletable.
 
 ## 2. The "Dirty Dozen" + Operational Adversarial Payloads
 1. **Unauthenticated Customer Read**: `get /customers/cust_1` with `auth == null` -> `PERMISSION_DENIED`.
@@ -24,3 +25,4 @@
 14. **Notification Message Tampering**: Update `/notifications/{id}` modifying `message` or `customer_phone` after dispatch (only `status` and `updatedAt` from `DISPATCHED` -> `DELIVERED|FAILED` allowed) -> `PERMISSION_DENIED`.
 15. **Delivery Owner/Order Tampering**: Update `/deliveries/{id}` modifying `customer_name` or `ownerId` (only `status`, `note`, `updatedAt` allowed) -> `PERMISSION_DENIED`.
 16. **Resolved Complaint Re-Opening Tampering**: Update a `RESOLVED` `/complaints/{id}` document back to `OPEN` -> `PERMISSION_DENIED`.
+17. **Cross-Tenant Log Deletion Attack**: Attempt to `delete` another owner's `/voice_transcripts/{id}` or `/agent_traces/{id}` document -> `PERMISSION_DENIED`.

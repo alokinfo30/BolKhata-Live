@@ -22,6 +22,7 @@ import {
   buildComplaintTicketNumber,
   buildSalesAndOrdersReport,
 } from '../utils/operationsReports';
+import { isFromPreviousDay } from '../utils/dailyLogRetention';
 import type {
   ApprovalRequest,
   ComplaintCategory,
@@ -1860,6 +1861,46 @@ export async function updateComplaintStatusById(
   }
 }
 
+/**
+ * Automatically purges previous-day logs from voice_transcripts and agent_traces
+ * so only the current local calendar day's operational logs remain in Firestore.
+ */
+export async function purgePreviousDayLogs(
+  ownerId: string,
+  now = new Date()
+): Promise<{ deletedTranscripts: number; deletedTraces: number }> {
+  let deletedTranscripts = 0;
+  let deletedTraces = 0;
 
+  try {
+    const [transcriptSnap, traceSnap] = await Promise.all([
+      getDocs(query(collection(db, 'voice_transcripts'), where('ownerId', '==', ownerId))),
+      getDocs(query(collection(db, 'agent_traces'), where('ownerId', '==', ownerId))),
+    ]);
 
+    const staleTranscriptRefs = transcriptSnap.docs
+      .filter((d) => isFromPreviousDay((d.data() as { createdAt?: unknown }).createdAt, now))
+      .map((d) => d.ref);
 
+    const staleTraceRefs = traceSnap.docs
+      .filter((d) => isFromPreviousDay((d.data() as { createdAt?: unknown }).createdAt, now))
+      .map((d) => d.ref);
+
+    const allRefs = [...staleTranscriptRefs, ...staleTraceRefs];
+    const CHUNK = 400;
+    for (let i = 0; i < allRefs.length; i += CHUNK) {
+      const batch = writeBatch(db);
+      for (const ref of allRefs.slice(i, i + CHUNK)) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+
+    deletedTranscripts = staleTranscriptRefs.length;
+    deletedTraces = staleTraceRefs.length;
+    return { deletedTranscripts, deletedTraces };
+  } catch (error) {
+    console.warn('Previous-day log cleanup skipped:', error);
+    return { deletedTranscripts, deletedTraces };
+  }
+}

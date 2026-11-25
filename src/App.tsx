@@ -21,6 +21,7 @@ import {
   logSentimentFeedback,
   lookupCustomerAndStock,
   manageDeliveryStatus,
+  purgePreviousDayLogs,
   registerCustomerComplaint,
   resolveApproval,
   seedShopDataIfEmpty,
@@ -33,6 +34,11 @@ import {
   type CsvCustomerInput,
   type CsvInventoryInput,
 } from './services/firestoreOps';
+import {
+  filterCurrentDayLogs,
+  getLocalDateKey,
+  getMsUntilNextLocalMidnight,
+} from './utils/dailyLogRetention';
 import { getApiUrl } from './services/backendConfig';
 import { useGeminiLiveVoice } from './hooks/useGeminiLiveVoice';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -111,7 +117,10 @@ function BolKhataApp() {
   const [undoBusy, setUndoBusy] = useState(false);
   const [reportLoading, setReportLoading] = useState(false);
   const [draftCommand, setDraftCommand] = useState<string | null>(null);
+  const [currentDayKey, setCurrentDayKey] = useState(() => getLocalDateKey());
 
+  const currentDayKeyRef = useRef(currentDayKey);
+  currentDayKeyRef.current = currentDayKey;
   const prevApprovalStatusesRef = useRef<Map<string, string>>(new Map());
   const locallyHandledApprovalsRef = useRef<Set<string>>(new Set());
 
@@ -151,6 +160,65 @@ function BolKhataApp() {
 
   const notifyHitlRef = useRef(voice.notifyHitlResolution);
   notifyHitlRef.current = voice.notifyHitlResolution;
+  const clearLiveTranscriptsRef = useRef(voice.clearLiveTranscripts);
+  clearLiveTranscriptsRef.current = voice.clearLiveTranscripts;
+
+  // Automatic daily log retention: purge previous days' voice_transcripts and agent_traces
+  // on sign-in, on tab focus after midnight, and on a scheduled local-midnight rollover timer.
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const uid = user.uid;
+    let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const runDailyCleanup = async (isRollover: boolean) => {
+      const todayKey = getLocalDateKey();
+      if (isRollover || todayKey !== currentDayKeyRef.current) {
+        currentDayKeyRef.current = todayKey;
+        setCurrentDayKey(todayKey);
+        clearLiveTranscriptsRef.current();
+        setTraces((prev) => filterCurrentDayLogs(prev));
+        setPersistedTranscripts((prev) => filterCurrentDayLogs(prev));
+      }
+      try {
+        await purgePreviousDayLogs(uid);
+      } catch (err) {
+        console.warn('[BolKhata] Daily log retention purge warning:', err);
+      }
+    };
+
+    const scheduleNextMidnightPurge = () => {
+      if (midnightTimer) clearTimeout(midnightTimer);
+      const delayMs = getMsUntilNextLocalMidnight();
+      midnightTimer = setTimeout(() => {
+        if (cancelled) return;
+        void runDailyCleanup(true);
+        scheduleNextMidnightPurge();
+      }, delayMs);
+    };
+
+    void runDailyCleanup(false);
+    scheduleNextMidnightPurge();
+
+    const handleResumeCheck = () => {
+      if (document.visibilityState === 'hidden') return;
+      const latestKey = getLocalDateKey();
+      if (latestKey !== currentDayKeyRef.current) {
+        void runDailyCleanup(true);
+        scheduleNextMidnightPurge();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResumeCheck);
+    window.addEventListener('focus', handleResumeCheck);
+
+    return () => {
+      cancelled = true;
+      if (midnightTimer) clearTimeout(midnightTimer);
+      document.removeEventListener('visibilitychange', handleResumeCheck);
+      window.removeEventListener('focus', handleResumeCheck);
+    };
+  }, [authReady, user]);
 
   useEffect(() => {
     if (!authReady || !user) return;
@@ -242,7 +310,7 @@ function BolKhataApp() {
           id: d.id,
           ...(d.data() as Omit<AgentTraceItem, 'id'>),
         }));
-        setTraces(sortByCreatedDesc(list));
+        setTraces(sortByCreatedDesc(filterCurrentDayLogs(list)));
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'agent_traces')
     );
@@ -266,8 +334,9 @@ function BolKhataApp() {
           id: d.id,
           ...(d.data() as Omit<PersistedVoiceTranscript, 'id'>),
         }));
-        list.sort((a, b) => getMillis(a.createdAt) - getMillis(b.createdAt));
-        setPersistedTranscripts(list.slice(-60));
+        const todayOnly = filterCurrentDayLogs(list);
+        todayOnly.sort((a, b) => getMillis(a.createdAt) - getMillis(b.createdAt));
+        setPersistedTranscripts(todayOnly.slice(-60));
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'voice_transcripts')
     );
@@ -981,6 +1050,7 @@ function BolKhataApp() {
                 liveTranscripts={voice.liveTranscripts}
                 persistedTranscripts={persistedTranscripts}
                 voiceError={voice.voiceError}
+                backendBridgeActive={voice.backendBridgeActive}
                 micUnavailable={voice.micUnavailable}
                 textOnlyMode={voice.textOnlyMode}
                 audioInputs={voice.audioInputs}

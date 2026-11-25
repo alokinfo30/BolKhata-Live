@@ -1,5 +1,10 @@
 import { executeBackendTool } from './toolHandlers';
 import { getWebSocketUrl, isStaticHostingWithoutBackend } from './backendConfig';
+import {
+  detectOperationalCommand,
+  formatBridgedToolAnnouncementPrompt,
+  type DetectedOperationalCommand,
+} from '../utils/operationalCommandRouter';
 import type {
   ActiveBillPreview,
   ApprovalRequest,
@@ -201,6 +206,7 @@ export interface GeminiLiveClientCallbacks {
   onAgentSpeakingChange: (speaking: boolean) => void;
   onBillPreview?: (bill: ActiveBillPreview) => void;
   onOperationalReport?: (report: OperationalReportSnapshot) => void;
+  onBackendCapabilitiesChange?: (hasFullOps: boolean) => void;
   onError: (message: string) => void;
 }
 
@@ -228,6 +234,12 @@ export class GeminiLiveClient {
   private currentRms = 0;
   private ownerId = '';
   private sessionId = '';
+  private knownCustomerNames: string[] = [];
+  private backendCapabilities = new Set<string>();
+  private spokenTurnBuffer = '';
+  private spokenBridgeTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastBridgedText = '';
+  private lastBridgedAt = 0;
   private callbacks: GeminiLiveClientCallbacks;
 
   constructor(callbacks: GeminiLiveClientCallbacks) {
@@ -243,6 +255,23 @@ export class GeminiLiveClient {
 
   setNoiseGateEnabled(val: boolean): void {
     this.noiseGateEnabled = val;
+  }
+
+  setKnownCustomerNames(names: string[]): void {
+    this.knownCustomerNames = names;
+  }
+
+  private hasBackendCapability(toolName: string): boolean {
+    return this.backendCapabilities.has(toolName);
+  }
+
+  private hasFullOperationalTools(): boolean {
+    return (
+      this.backendCapabilities.has('get_sales_and_orders_report') &&
+      this.backendCapabilities.has('manage_delivery_status') &&
+      this.backendCapabilities.has('register_customer_complaint') &&
+      this.backendCapabilities.has('create_receipt_and_notify_store')
+    );
   }
 
   async connect(
@@ -399,10 +428,15 @@ export class GeminiLiveClient {
         id?: string;
         name?: string;
         args?: Record<string, unknown>;
+        capabilities?: string[];
         message?: string;
       };
 
       if (msg.type === 'session_ready') {
+        this.backendCapabilities = new Set(
+          Array.isArray(msg.capabilities) ? msg.capabilities : []
+        );
+        this.callbacks.onBackendCapabilitiesChange?.(this.hasFullOperationalTools());
         this.callbacks.onSessionReady();
       } else if (msg.type === 'audio' && msg.data) {
         this.scheduleOutputAudio(msg.data);
@@ -411,9 +445,16 @@ export class GeminiLiveClient {
         this.callbacks.onInterrupted();
       } else if (msg.type === 'input_transcript' && msg.text) {
         this.callbacks.onInputTranscript(msg.text);
+        if (!this.hasFullOperationalTools()) {
+          this.spokenTurnBuffer = `${this.spokenTurnBuffer} ${msg.text}`.trim();
+          this.scheduleSpokenOperationalBridge();
+        }
       } else if (msg.type === 'output_transcript' && msg.text) {
         this.callbacks.onOutputTranscript(msg.text);
       } else if (msg.type === 'turn_complete') {
+        if (!this.hasFullOperationalTools() && this.spokenTurnBuffer) {
+          void this.tryRunSpokenOperationalBridge();
+        }
         this.callbacks.onTurnComplete();
       } else if (msg.type === 'tool_call' && msg.id && msg.name) {
         void this.dispatchToolCall(msg.id, msg.name, msg.args || {});
@@ -585,9 +626,98 @@ export class GeminiLiveClient {
     this.callbacks.onAgentSpeakingChange(false);
   }
 
+  private scheduleSpokenOperationalBridge(): void {
+    if (this.spokenBridgeTimer) {
+      clearTimeout(this.spokenBridgeTimer);
+    }
+    this.spokenBridgeTimer = setTimeout(() => {
+      this.spokenBridgeTimer = null;
+      void this.tryRunSpokenOperationalBridge();
+    }, 650);
+  }
+
+  private async tryRunSpokenOperationalBridge(): Promise<void> {
+    const utterance = this.spokenTurnBuffer.trim();
+    this.spokenTurnBuffer = '';
+    if (!utterance || !this.ownerId || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    const detected = detectOperationalCommand(
+      utterance,
+      this.knownCustomerNames,
+      this.lastLookupCustomer?.name
+    );
+    if (!detected || this.hasBackendCapability(detected.toolName)) {
+      return;
+    }
+
+    const now = Date.now();
+    if (
+      utterance.toLowerCase() === this.lastBridgedText &&
+      now - this.lastBridgedAt < 4000
+    ) {
+      return;
+    }
+    this.lastBridgedText = utterance.toLowerCase();
+    this.lastBridgedAt = now;
+
+    this.flushPlayback();
+    await this.executeBridgedCommand(detected, utterance);
+  }
+
+  private async executeBridgedCommand(
+    detected: DetectedOperationalCommand,
+    originalCommand: string
+  ): Promise<void> {
+    if (!this.ownerId || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+    const enrichedArgs: Record<string, unknown> =
+      detected.toolName === 'register_customer_complaint' && this.lastLookupCustomer?.name
+        ? { ...detected.args, _fallback_customer_name: this.lastLookupCustomer.name }
+        : detected.args;
+
+    const response = await executeBackendTool(
+      this.ownerId,
+      this.sessionId,
+      detected.toolName,
+      enrichedArgs
+    );
+
+    if (
+      detected.toolName === 'get_sales_and_orders_report' &&
+      this.callbacks.onOperationalReport &&
+      typeof response.period_label === 'string'
+    ) {
+      this.callbacks.onOperationalReport(response as unknown as OperationalReportSnapshot);
+    }
+
+    const announcementPrompt = formatBridgedToolAnnouncementPrompt(
+      detected.toolName,
+      originalCommand,
+      response
+    );
+
+    this.turnT0 = performance.now();
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'text_turn', text: announcementPrompt }));
+    }
+  }
+
   sendTextTurn(text: string): void {
     const cleaned = text.trim();
     if (!cleaned || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+    const detected = detectOperationalCommand(
+      cleaned,
+      this.knownCustomerNames,
+      this.lastLookupCustomer?.name
+    );
+    if (detected && !this.hasBackendCapability(detected.toolName)) {
+      void this.executeBridgedCommand(detected, cleaned);
+      return;
+    }
+
     this.turnT0 = performance.now();
     this.ws.send(JSON.stringify({ type: 'text_turn', text: cleaned }));
   }
@@ -617,6 +747,11 @@ export class GeminiLiveClient {
   }
 
   disconnect(): void {
+    if (this.spokenBridgeTimer) {
+      clearTimeout(this.spokenBridgeTimer);
+      this.spokenBridgeTimer = null;
+    }
+    this.spokenTurnBuffer = '';
     cancelAnimationFrame(this.rafLevelId);
     this.flushPlayback();
 

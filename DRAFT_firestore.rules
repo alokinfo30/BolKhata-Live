@@ -460,7 +460,8 @@ service cloud.firestore {
         && isValidId(traceId)
         && isValidAgentTrace(incoming())
         && incoming().createdAt == request.time;
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isValidId(traceId) && isOwnerOfExisting();
     }
 
     // Persisted Voice Transcripts Collection
@@ -471,7 +472,8 @@ service cloud.firestore {
         && isValidId(transcriptId)
         && isValidVoiceTranscript(incoming())
         && incoming().createdAt == request.time;
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isValidId(transcriptId) && isOwnerOfExisting();
     }
 
     // Digital Receipts (Parchi) Collection (PII isolated to ownerId)

@@ -43,6 +43,7 @@ export function useGeminiLiveVoice({
   const [textOnlyMode, setTextOnlyMode] = useState(false);
   const [audioInputs, setAudioInputs] = useState<AudioInputOption[]>([]);
   const [selectedMicId, setSelectedMicId] = useState<string>('');
+  const [backendBridgeActive, setBackendBridgeActive] = useState(false);
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
   const ownerIdRef = useRef(ownerId);
@@ -104,6 +105,16 @@ export function useGeminiLiveVoice({
     }
   }, []);
 
+  const clearLiveTranscripts = useCallback(() => {
+    pendingUserRef.current = '';
+    pendingAgentRef.current = '';
+    setLiveTranscripts([]);
+  }, []);
+
+  useEffect(() => {
+    clientRef.current?.setKnownCustomerNames(customers.map((c) => c.name));
+  }, [customers]);
+
   const refreshAudioDevices = useCallback(async () => {
     const list = await listAudioInputDevices();
     setAudioInputs(list);
@@ -130,6 +141,7 @@ export function useGeminiLiveVoice({
     setIsConnecting(false);
     setIsAgentSpeaking(false);
     setTextOnlyMode(false);
+    setBackendBridgeActive(false);
     setMicLevel(0);
   }, [flushPendingTurns]);
 
@@ -143,6 +155,7 @@ export function useGeminiLiveVoice({
       setVoiceError(null);
       setMicUnavailable(false);
       setTextOnlyMode(useTextOnly);
+      setBackendBridgeActive(false);
       setIsConnecting(true);
       sessionIdRef.current = `sess_${Date.now()}`;
       pendingUserRef.current = '';
@@ -170,6 +183,7 @@ export function useGeminiLiveVoice({
         flushPendingTurns();
         setIsConnected(false);
         setIsConnecting(false);
+        setBackendBridgeActive(false);
       },
       onInputTranscript: (text) => {
         const uid = ownerIdRef.current;
@@ -231,6 +245,7 @@ export function useGeminiLiveVoice({
       onAgentSpeakingChange: (speaking) => setIsAgentSpeaking(speaking),
       onBillPreview: (bill) => setActiveBillPreview(bill),
       onOperationalReport: (report) => setLatestOperationalReport(report),
+      onBackendCapabilitiesChange: (hasFullOps) => setBackendBridgeActive(!hasFullOps),
       onError: (message) => {
         setVoiceError(message);
         setIsConnecting(false);
@@ -240,6 +255,7 @@ export function useGeminiLiveVoice({
     clientRef.current = client;
     client.setMuted(isMuted);
     client.setNoiseGateEnabled(noisyEnvMode);
+    client.setKnownCustomerNames(customersRef.current.map((c) => c.name));
 
     const catalogSummary = [
       'CUSTOMERS: ' +
@@ -388,6 +404,8 @@ export function useGeminiLiveVoice({
     latestOperationalReport,
     setLatestOperationalReport,
     liveTranscripts,
+    clearLiveTranscripts,
+    backendBridgeActive,
     voiceError,
     micUnavailable,
     textOnlyMode,
