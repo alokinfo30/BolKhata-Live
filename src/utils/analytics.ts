@@ -104,8 +104,21 @@ export function buildDailyTransactionVolumeSeries(
     });
   }
 
+  const reversedTxIds = new Set<string>();
+  for (const tx of transactions) {
+    if (!tx) continue;
+    const rec = tx as Pick<LedgerTransaction, 'type' | 'status' | 'reversed_tx_id'>;
+    if (rec.type === 'REVERSAL' && rec.status === 'COMPLETED' && rec.reversed_tx_id) {
+      reversedTxIds.add(rec.reversed_tx_id.trim());
+    }
+  }
+
   for (const tx of transactions) {
     if (!tx || tx.status !== 'COMPLETED') continue;
+    if (tx.type === 'REVERSAL') continue;
+    const maybeTxId = (tx as { tx_id?: string }).tx_id;
+    if (maybeTxId && reversedTxIds.has(maybeTxId.trim())) continue;
+
     const rawAmount = Number(tx.total_amount);
     if (!Number.isFinite(rawAmount) || rawAmount < 0) continue;
 

@@ -471,18 +471,26 @@ function BolKhataApp() {
     }
   };
 
-  const handleManualUndo = async () => {
-    if (!user) return;
+  const handleManualUndo = async (targetTxId: string, reason?: string) => {
+    if (!user || !targetTxId) return;
     setUndoBusy(true);
     try {
-      const res = await undoLastTransaction(user.uid, 'Manual rollback from counter');
+      const res = await undoLastTransaction(user.uid, {
+        target_tx_id: targetTxId,
+        user_confirmed: true,
+        reason: reason || 'Confirmed reversal from counter UI',
+      });
       if (res.undone) {
         await logAgentTrace(
           user.uid,
-          'manual_undo',
+          'manual_reversal',
           'UNDO',
-          'Counter Entry Rolled Back',
-          `Restored ${res.customer_name} balance to ₹${res.restored_balance} and stock to ${res.restored_stock}`,
+          `Reversal Entry ${String(res.reversal_tx_id || '')} Posted`,
+          `Preserved ${String(res.tx_id)} · Reversed ${String(res.customer_name)} (₹${Number(
+            res.reversed_amount || 0
+          ).toLocaleString('en-IN')}). Delta Bal -> ₹${String(res.restored_balance)}, Stock -> ${String(
+            res.restored_stock
+          )}`,
           0
         );
       }
@@ -1109,6 +1117,8 @@ function BolKhataApp() {
                 onImportInventory={handleImportInventory}
                 onOpenReceiptModal={setReceiptModalReq}
                 onMarkNotificationDelivered={handleMarkNotificationDelivered}
+                onConfirmReversal={handleManualUndo}
+                undoBusy={undoBusy}
               />
             )}
 

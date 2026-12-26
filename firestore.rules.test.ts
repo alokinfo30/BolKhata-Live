@@ -154,6 +154,15 @@ export const DIRTY_DOZEN_TEST_CASES: DirtyDozenCase[] = [
     description:
       'Attempting to delete another store owner voice_transcripts or agent_traces document must fail.',
   },
+  {
+    id: 18,
+    name: 'Reversal Audit Entry Tampering',
+    collection: 'transactions',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    description:
+      'Creating a REVERSAL without reversed_tx_id/reversed_tx_type, or attempting to update/undo a REVERSAL entry, must fail.',
+  },
 ];
 
 import fs from 'fs';
@@ -166,8 +175,8 @@ describe('Firestore Security Rules — Dirty Dozen + Receipt/Notification Invari
     fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8')
   ) as { firestore: Record<string, unknown> };
 
-  it('defines all 17 adversarial security test vectors', () => {
-    expect(DIRTY_DOZEN_TEST_CASES).toHaveLength(17);
+  it('defines all 18 adversarial security test vectors', () => {
+    expect(DIRTY_DOZEN_TEST_CASES).toHaveLength(18);
     for (const tc of DIRTY_DOZEN_TEST_CASES) {
       expect(tc.expected).toBe('PERMISSION_DENIED');
     }
@@ -207,6 +216,11 @@ describe('Firestore Security Rules — Dirty Dozen + Receipt/Notification Invari
     expect(rulesText).toContain("existing().status != 'RESOLVED'");
     expect(rulesText).toContain('allow delete: if isValidId(transcriptId) && isOwnerOfExisting();');
     expect(rulesText).toContain('allow delete: if isValidId(traceId) && isOwnerOfExisting();');
+    expect(rulesText).toContain("existing().type != 'REVERSAL'");
+    expect(rulesText).toContain("'reversed_tx_id' in data");
+    expect(rulesText).toContain("'reversed_tx_type' in data");
+    expect(rulesText).not.toContain('match /distributors/{distributorId}');
+    expect(rulesText).not.toContain('match /distributor_alerts/{alertId}');
   });
 
   it('covers every collection declared in firebase-blueprint.json with explicit match blocks', () => {

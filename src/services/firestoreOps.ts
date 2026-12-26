@@ -23,6 +23,14 @@ import {
   buildSalesAndOrdersReport,
 } from '../utils/operationsReports';
 import { isFromPreviousDay } from '../utils/dailyLogRetention';
+import {
+  buildReversalDocId,
+  buildReversalTxId,
+  computeDeltaReversal,
+  previewReversalTarget,
+  type ReversalPreviewResult,
+  type ReversalTargetFilter,
+} from '../utils/transactionReversal';
 import type {
   ApprovalRequest,
   ComplaintCategory,
@@ -37,6 +45,7 @@ import type {
   NotificationChannel,
   NotificationStatus,
   OperationalReportSnapshot,
+  OriginalTxType,
   Receipt,
   RestockOrder,
   SentimentLabel,
@@ -702,100 +711,218 @@ export async function executeLedgerAndInventoryTx(
   }
 }
 
-export async function undoLastTransaction(
+export async function previewUndoTransaction(
   ownerId: string,
-  reason?: string
-): Promise<Record<string, unknown>> {
-  let targetDocId = 'undo';
+  filter: ReversalTargetFilter = {}
+): Promise<ReversalPreviewResult> {
   try {
     const snap = await getDocs(
       query(collection(db, 'transactions'), where('ownerId', '==', ownerId))
     );
-    const sortedDocs = [...snap.docs].sort((a, b) => {
-      const ta = (a.data() as { createdAt?: Timestamp }).createdAt?.toMillis?.() ?? 0;
-      const tb = (b.data() as { createdAt?: Timestamp }).createdAt?.toMillis?.() ?? 0;
-      return tb - ta;
+    const list = snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<LedgerTransaction, 'id'>),
+    }));
+    return previewReversalTarget(list, filter);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'transactions');
+  }
+}
+
+export interface UndoTransactionOptions extends ReversalTargetFilter {
+  reason?: string;
+  user_confirmed?: boolean;
+}
+
+export async function undoLastTransaction(
+  ownerId: string,
+  optionsOrReason?: string | UndoTransactionOptions
+): Promise<Record<string, unknown>> {
+  const opts: UndoTransactionOptions =
+    typeof optionsOrReason === 'string'
+      ? { reason: optionsOrReason, user_confirmed: false }
+      : optionsOrReason || {};
+
+  let targetDocId = 'reversal';
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'transactions'), where('ownerId', '==', ownerId))
+    );
+    const allTxs: LedgerTransaction[] = snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<LedgerTransaction, 'id'>),
+    }));
+
+    const preview = previewReversalTarget(allTxs, {
+      target_tx_id: opts.target_tx_id,
+      customer_name: opts.customer_name,
+      item_name: opts.item_name,
+      amount: opts.amount,
     });
-    const targetDoc = sortedDocs.find((d) => (d.data() as LedgerTransaction).status === 'COMPLETED');
+
+    if (preview.status !== 'READY_FOR_CONFIRMATION' || !preview.target) {
+      return {
+        undone: false,
+        requires_confirmation: true,
+        preview_status: preview.status,
+        message: preview.readback_prompt_hinglish,
+        preview,
+      };
+    }
+
+    // Hard safety guard: never post a reversal without explicit user confirmation AND explicit target TX ID.
+    if (!opts.user_confirmed || !opts.target_tx_id) {
+      return {
+        undone: false,
+        requires_confirmation: true,
+        preview_status: 'READY_FOR_CONFIRMATION',
+        message: preview.readback_prompt_hinglish,
+        preview,
+      };
+    }
+
+    const targetDoc = snap.docs.find((d) => d.id === preview.target!.id);
     if (!targetDoc) {
-      return { undone: false, message: 'No completed transaction found to undo.' };
+      return { undone: false, message: 'Target transaction document not found.' };
     }
 
     targetDocId = targetDoc.id;
+    const reversalDocId = buildReversalDocId(targetDoc.id);
+    const reversalRef = doc(db, 'transactions', reversalDocId);
     const initialTx = targetDoc.data() as LedgerTransaction;
     const custRef = doc(db, 'customers', initialTx.customer_id);
     const invSnap =
-      initialTx.type !== 'JAMA' && initialTx.item_sku !== 'PAYMENT_JAMA'
+      initialTx.type !== 'JAMA' &&
+      initialTx.type !== 'REVERSAL' &&
+      initialTx.item_sku !== 'PAYMENT_JAMA'
         ? await getDocs(query(collection(db, 'inventory'), where('ownerId', '==', ownerId)))
         : null;
-    const invDoc = invSnap?.docs.find((d) => (d.data() as InventoryItem).sku === initialTx.item_sku);
+    const invDoc = invSnap?.docs.find(
+      (d) => (d.data() as InventoryItem).sku === initialTx.item_sku
+    );
     const invRef = invDoc ? doc(db, 'inventory', invDoc.id) : null;
 
-    const undoneSummary = await runTransaction(db, async (transaction) => {
-      // Perform all reads strictly before any writes inside the transaction
+    const reversalSummary = await runTransaction(db, async (transaction) => {
+      // Perform all reads strictly before any writes inside the atomic transaction
       const txSnap = await transaction.get(targetDoc.ref);
+      const existingRevSnap = await transaction.get(reversalRef);
       const custSnap = await transaction.get(custRef);
       const invTxSnap = invRef ? await transaction.get(invRef) : null;
 
       if (!txSnap.exists()) {
-        throw new Error('Transaction already undone.');
+        throw new Error('Original transaction not found.');
       }
-      const liveTx = txSnap.data() as LedgerTransaction;
-      if (liveTx.status !== 'COMPLETED') {
-        throw new Error('Transaction already undone.');
+      if (existingRevSnap.exists()) {
+        throw new Error('Transaction already reversed.');
       }
 
-      const restoredBalance = Math.max(0, Number(liveTx.previous_balance) || 0);
-      const restoredStock = Math.max(0, Number(liveTx.previous_stock) || 0);
+      const liveTx = txSnap.data() as LedgerTransaction;
+      if (liveTx.ownerId !== ownerId) {
+        throw new Error('Transaction ownership mismatch.');
+      }
+      if (liveTx.status !== 'COMPLETED' || liveTx.type === 'REVERSAL') {
+        throw new Error('Transaction already reversed.');
+      }
+
+      const originalType: OriginalTxType =
+        liveTx.type === 'JAMA' || liveTx.type === 'CASH_SALE' ? liveTx.type : 'UDHAAR';
+
+      const liveCustData = custSnap.exists() ? (custSnap.data() as Customer) : null;
+      const liveBalance =
+        liveCustData && liveCustData.ownerId === ownerId
+          ? Math.max(0, Number(liveCustData.current_udhaar_balance) || 0)
+          : 0;
+
+      const liveInvData = invTxSnap?.exists() ? (invTxSnap.data() as InventoryItem) : null;
+      const canAdjustStock = Boolean(
+        invRef && liveInvData && liveInvData.ownerId === ownerId && Number(liveTx.qty) > 0
+      );
+      const liveStock = liveInvData ? Math.max(0, Number(liveInvData.stock_qty) || 0) : 0;
+
+      // Pure delta adjustment against LIVE balance & stock — never clobbers intervening orders
+      const delta = computeDeltaReversal({
+        txType: originalType,
+        txAmount: Number(liveTx.total_amount) || 0,
+        txQty: Number(liveTx.qty) || 0,
+        hasInventoryItem: canAdjustStock,
+        liveCustomerBalance: liveBalance,
+        liveStockQty: liveStock,
+      });
+
       const now = serverTimestamp();
 
-      if (
-        liveTx.type !== 'CASH_SALE' &&
-        custSnap.exists() &&
-        (custSnap.data() as Customer).ownerId === ownerId
-      ) {
+      if (originalType !== 'CASH_SALE' && liveCustData && liveCustData.ownerId === ownerId) {
         transaction.update(custRef, {
-          current_udhaar_balance: restoredBalance,
+          current_udhaar_balance: delta.newBalance,
           updatedAt: now,
         });
       }
 
-      if (
-        invRef &&
-        invTxSnap?.exists() &&
-        (invTxSnap.data() as InventoryItem).ownerId === ownerId &&
-        Number(liveTx.qty) > 0
-      ) {
+      if (canAdjustStock && invRef && delta.stockDelta !== 0) {
         transaction.update(invRef, {
-          stock_qty: restoredStock,
+          stock_qty: delta.newStock,
           updatedAt: now,
         });
       }
 
-      transaction.update(targetDoc.ref, {
-        status: 'UNDONE',
+      const reversalTxId = buildReversalTxId(liveTx.tx_id);
+      const cleanReason = clampStr(opts.reason, 180, 'Operator-confirmed counter reversal');
+
+      // Write a SEPARATE immutable REVERSAL entry — original transaction stays 100% intact
+      transaction.set(reversalRef, {
+        ownerId,
+        tx_id: reversalTxId,
+        customer_id: liveTx.customer_id,
+        customer_name: clampStr(liveTx.customer_name, 120),
+        item_sku: clampStr(liveTx.item_sku, 64),
+        item_name: clampStr(liveTx.item_name, 140),
+        unit: clampStr(liveTx.unit, 32),
+        qty: Math.max(0, Number(liveTx.qty) || 0),
+        unit_price: Math.max(0, Number(liveTx.unit_price) || 0),
+        total_amount: Math.max(0, Number(liveTx.total_amount) || 0),
+        type: 'REVERSAL',
+        status: 'COMPLETED',
+        previous_balance: liveBalance,
+        previous_stock: liveStock,
+        reversed_tx_id: liveTx.tx_id,
+        reversed_tx_type: originalType,
+        note: clampStr(
+          `Reversal of ${liveTx.tx_id} (${originalType}) · ${cleanReason}`,
+          300
+        ),
+        createdAt: now,
         updatedAt: now,
       });
 
       return {
         tx_id: liveTx.tx_id,
+        reversal_tx_id: reversalTxId,
+        original_type: originalType,
         customer_name: liveTx.customer_name,
         item_name: liveTx.item_name,
-        restored_balance: restoredBalance,
-        restored_stock: restoredStock,
+        qty: Number(liveTx.qty) || 0,
+        unit: liveTx.unit,
+        reversed_amount: Math.max(0, Number(liveTx.total_amount) || 0),
+        previous_live_balance: liveBalance,
+        restored_balance: delta.newBalance,
+        balance_delta: delta.balanceDelta,
+        previous_live_stock: liveStock,
+        restored_stock: delta.newStock,
+        stock_delta: delta.stockDelta,
+        original_preserved: true,
+        reason: cleanReason,
       };
     });
 
     return {
       undone: true,
-      ...undoneSummary,
-      reason: reason || 'Voice undo requested',
+      ...reversalSummary,
     };
   } catch (error) {
-    if (error instanceof Error && error.message === 'Transaction already undone.') {
-      return { undone: false, message: 'Latest transaction was already undone.' };
+    if (error instanceof Error && error.message === 'Transaction already reversed.') {
+      return { undone: false, message: 'This transaction already has a reversal audit entry.' };
     }
-    handleFirestoreError(error, OperationType.UPDATE, `transactions/${targetDocId}`);
+    handleFirestoreError(error, OperationType.CREATE, `transactions/${buildReversalDocId(targetDocId)}`);
   }
 }
 

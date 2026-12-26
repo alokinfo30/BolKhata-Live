@@ -99,11 +99,11 @@ export const AVAILABLE_VOICE_COMMANDS_CATALOG: VoiceCommandExample[] = [
   {
     id: 'cmd-undo-entry',
     command: 'Galti ho gayi, pichli entry cancel karo.',
-    description: 'Atomically rolls back the last ledger entry and restores both Khata balance and godown stock.',
+    description: 'Reads back customer name, amount, and TX ID first, then posts a separate delta reversal entry so the original stays intact.',
     category: 'complaints',
     language: 'hinglish',
     languageLabel: 'Hinglish',
-    tools: 'undo_last_transaction',
+    tools: 'preview_undo_transaction · undo_last_transaction',
   },
   {
     id: 'cmd-receipt-all',

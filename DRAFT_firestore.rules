@@ -88,7 +88,8 @@ service cloud.firestore {
           'ownerId', 'tx_id', 'customer_id', 'customer_name',
           'item_sku', 'item_name', 'unit', 'qty', 'unit_price',
           'total_amount', 'type', 'status', 'previous_balance',
-          'previous_stock', 'note', 'createdAt', 'updatedAt'
+          'previous_stock', 'note', 'reversed_tx_id', 'reversed_tx_type',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
@@ -101,8 +102,17 @@ service cloud.firestore {
         && data.qty is number && data.qty >= 0
         && data.unit_price is number && data.unit_price >= 0
         && data.total_amount is number && data.total_amount >= 0
-        && data.type in ['UDHAAR', 'JAMA', 'CASH_SALE']
+        && data.type in ['UDHAAR', 'JAMA', 'CASH_SALE', 'REVERSAL']
         && data.status in ['COMPLETED', 'UNDONE', 'PENDING_APPROVAL']
+        && (
+          (data.type == 'REVERSAL'
+            && data.status == 'COMPLETED'
+            && 'reversed_tx_id' in data && isValidId(data.reversed_tx_id) && data.reversed_tx_id.size() <= 64
+            && 'reversed_tx_type' in data && data.reversed_tx_type in ['UDHAAR', 'JAMA', 'CASH_SALE'])
+          || (data.type != 'REVERSAL'
+            && !('reversed_tx_id' in data)
+            && !('reversed_tx_type' in data))
+        )
         && data.previous_balance is number && data.previous_balance >= 0
         && data.previous_stock is number && data.previous_stock >= 0
         && data.note is string && data.note.size() <= 300
@@ -390,6 +400,7 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && existing().type != 'REVERSAL'
         && existing().status == 'COMPLETED'
         && incoming().status == 'UNDONE'
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);

@@ -70,8 +70,16 @@ export function buildCustomerLedgerCsv(
     }
   >();
 
+  const reversedTxIds = new Set<string>();
+  for (const tx of transactions) {
+    if (tx && tx.type === 'REVERSAL' && tx.status === 'COMPLETED' && tx.reversed_tx_id) {
+      reversedTxIds.add(tx.reversed_tx_id.trim());
+    }
+  }
+
   for (const tx of transactions) {
     if (!tx || tx.status !== 'COMPLETED' || !tx.customer_id) continue;
+    if (tx.type === 'REVERSAL' || reversedTxIds.has(tx.tx_id)) continue;
     const prev = txStatsByCustomer.get(tx.customer_id) ?? {
       completedCount: 0,
       udhaarTotal: 0,

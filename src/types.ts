@@ -1,4 +1,5 @@
-export type TxType = 'UDHAAR' | 'JAMA' | 'CASH_SALE';
+export type OriginalTxType = 'UDHAAR' | 'JAMA' | 'CASH_SALE';
+export type TxType = OriginalTxType | 'REVERSAL';
 export type TxStatus = 'COMPLETED' | 'UNDONE' | 'PENDING_APPROVAL';
 export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
 export type RestockStatus = 'ORDERED' | 'RECEIVED' | 'CANCELLED';
@@ -166,6 +167,8 @@ export interface LedgerTransaction {
   previous_balance: number;
   previous_stock: number;
   note: string;
+  reversed_tx_id?: string;
+  reversed_tx_type?: OriginalTxType;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

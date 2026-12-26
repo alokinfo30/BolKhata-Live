@@ -48,6 +48,11 @@ import {
   type VoiceLanguagePreset,
   type WorkspaceTab,
 } from '../utils/voiceSuggestions';
+import {
+  getReversedTransactionIds,
+  previewReversalTarget,
+  type ReversalPreviewResult,
+} from '../utils/transactionReversal';
 import type {
   ActiveBillPreview,
   AgentTraceItem,
@@ -107,7 +112,7 @@ interface CounterWorkspaceProps {
     customerQuery?: string,
     itemQuery?: string
   ) => Promise<Record<string, unknown> | null>;
-  onManualUndo: () => Promise<void>;
+  onManualUndo: (targetTxId: string, reason?: string) => Promise<void>;
   undoBusy: boolean;
   onOpenReceiptModal: (opts: {
     mode: 'single' | 'broadcast';
@@ -333,6 +338,7 @@ export const CounterWorkspace: React.FC<CounterWorkspaceProps> = ({
   const [newComplaintCategory, setNewComplaintCategory] = useState('QUALITY');
   const [newComplaintDesc, setNewComplaintDesc] = useState('');
   const [opsBusyId, setOpsBusyId] = useState<string | null>(null);
+  const [reversalPreview, setReversalPreview] = useState<ReversalPreviewResult | null>(null);
 
   const [quickMenuMsgId, setQuickMenuMsgId] = useState<string | null>(null);
   const [quickActionTab, setQuickActionTab] = useState<'lookup' | 'correct'>('lookup');
@@ -392,7 +398,13 @@ export const CounterWorkspace: React.FC<CounterWorkspaceProps> = ({
 
   const pendingApprovals = approvals.filter((a) => a.status === 'PENDING');
   const lowStockItems = inventory.filter((i) => i.stock_qty < i.reorder_threshold);
-  const completedTxs = transactions.filter((t) => t.status === 'COMPLETED');
+  const reversedTxIds = getReversedTransactionIds(transactions);
+  const completedTxs = transactions.filter(
+    (t) =>
+      t.status === 'COMPLETED' &&
+      t.type !== 'REVERSAL' &&
+      !reversedTxIds.has(t.tx_id)
+  );
 
   const recentUserInputs = [
     ...liveTranscripts
@@ -1786,14 +1798,61 @@ export const CounterWorkspace: React.FC<CounterWorkspaceProps> = ({
                 <button
                   type="button"
                   disabled={completedTxs.length === 0 || undoBusy}
-                  onClick={onManualUndo}
+                  onClick={() => setReversalPreview(previewReversalTarget(transactions))}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  {undoBusy ? 'Undoing...' : 'Undo Last'}
+                  {undoBusy ? 'Reversing...' : 'Reverse Entry'}
                 </button>
               </div>
             </div>
+
+            {reversalPreview && reversalPreview.target && (
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5 space-y-2.5 text-xs text-amber-950">
+                <div className="font-semibold flex items-center gap-1.5 text-amber-900">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  Confirm Reversal Read-Back (Original Entry Stays Preserved)
+                </div>
+                <p className="leading-relaxed">
+                  <strong>{reversalPreview.target.customer_name}</strong> ·{' '}
+                  {reversalPreview.target.qty > 0
+                    ? `${reversalPreview.target.qty} ${reversalPreview.target.unit} ${reversalPreview.target.item_name}`
+                    : reversalPreview.target.item_name}{' '}
+                  ({reversalPreview.target.type}) ·{' '}
+                  <strong className="font-mono tabular-nums">
+                    {formatInr(reversalPreview.target.total_amount)}
+                  </strong>{' '}
+                  · <span className="font-mono">{reversalPreview.target.tx_id}</span>
+                </p>
+                {reversalPreview.newer_different_customer_warning && (
+                  <p className="text-red-800 font-medium">
+                    Busy-counter warning: other customer entries ({reversalPreview.newer_customer_names.join(', ')}) were recorded nearby/afterward. Only this TX ID will receive a delta reversal.
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={undoBusy}
+                    onClick={async () => {
+                      const targetId = reversalPreview.target!.tx_id;
+                      await onManualUndo(targetId, 'Confirmed via Counter read-back');
+                      setReversalPreview(null);
+                    }}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 rounded-md hover:bg-amber-800 disabled:opacity-50"
+                  >
+                    {undoBusy ? 'Posting Reversal...' : 'Confirm & Post Reversal'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={undoBusy}
+                    onClick={() => setReversalPreview(null)}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
 
             {transactions.length === 0 ? (
               <p className="text-xs text-slate-500 py-4 text-center">
@@ -1801,47 +1860,85 @@ export const CounterWorkspace: React.FC<CounterWorkspaceProps> = ({
               </p>
             ) : (
               <div className="divide-y divide-slate-100">
-                {transactions.slice(0, 5).map((tx) => (
-                  <div
-                    key={tx.id}
-                    className={`py-2.5 flex items-center justify-between gap-3 ${
-                      tx.status === 'UNDONE' ? 'opacity-50 line-through' : ''
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-slate-900 truncate">
-                        {tx.customer_name}
+                {transactions.slice(0, 6).map((tx) => {
+                  const isReversal = tx.type === 'REVERSAL';
+                  const isReversedOriginal = reversedTxIds.has(tx.tx_id);
+                  const isEligible =
+                    tx.status === 'COMPLETED' && !isReversal && !isReversedOriginal;
+                  return (
+                    <div
+                      key={tx.id}
+                      className={`py-2.5 flex items-center justify-between gap-3 ${
+                        tx.status === 'UNDONE' ? 'opacity-50 line-through' : ''
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-slate-900 truncate">
+                          {tx.customer_name}
+                          {isReversal && (
+                            <span className="ml-2 text-[11px] font-mono font-semibold text-amber-800">
+                              REVERSAL of {tx.reversed_tx_id}
+                            </span>
+                          )}
+                          {isReversedOriginal && (
+                            <span className="ml-2 text-[11px] font-mono text-slate-500">
+                              (Reversed · Preserved)
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-500 truncate">
+                          {tx.qty > 0 ? `${tx.qty} ${tx.unit} ${tx.item_name}` : tx.item_name}{' '}
+                          <span aria-hidden="true">·</span> {tx.type}{' '}
+                          <span aria-hidden="true">·</span>{' '}
+                          <span className="font-mono">{tx.tx_id}</span>
+                        </div>
                       </div>
-                      <div className="text-xs text-slate-500 truncate">
-                        {tx.qty > 0 ? `${tx.qty} ${tx.unit} ${tx.item_name}` : tx.item_name}{' '}
-                        <span aria-hidden="true">·</span> {tx.type}{' '}
-                        <span aria-hidden="true">·</span> {tx.status}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
-                        {formatInr(tx.total_amount)}
-                      </span>
-                      {tx.status === 'COMPLETED' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenReceiptModal({
-                              mode: 'single',
-                              customerId: tx.customer_id,
-                              transactionId: tx.id,
-                            })
-                          }
-                          title="Create Parchi receipt and notify this store"
-                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100 whitespace-nowrap"
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`font-mono text-sm font-semibold tabular-nums ${
+                            isReversal ? 'text-amber-800' : 'text-slate-900'
+                          }`}
                         >
-                          <FileText className="w-3 h-3" />
-                          Parchi
-                        </button>
-                      )}
+                          {isReversal ? '−' : ''}
+                          {formatInr(tx.total_amount)}
+                        </span>
+                        {isEligible && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={undoBusy}
+                              onClick={() =>
+                                setReversalPreview(
+                                  previewReversalTarget(transactions, { target_tx_id: tx.tx_id })
+                                )
+                              }
+                              title="Read back and post a separate reversal entry for this exact transaction"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-50 whitespace-nowrap"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              Reverse
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenReceiptModal({
+                                  mode: 'single',
+                                  customerId: tx.customer_id,
+                                  transactionId: tx.id,
+                                })
+                              }
+                              title="Create Parchi receipt and notify this store"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100 whitespace-nowrap"
+                            >
+                              <FileText className="w-3 h-3" />
+                              Parchi
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 

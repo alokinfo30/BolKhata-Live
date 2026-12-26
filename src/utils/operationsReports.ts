@@ -161,8 +161,24 @@ export function buildSalesAndOrdersReport(params: {
     return ms >= tf.startMs && ms <= tf.endMs;
   });
 
-  const completed = inRangeTxs.filter((tx) => tx.status === 'COMPLETED');
-  const undone = inRangeTxs.filter((tx) => tx.status === 'UNDONE');
+  const reversedTxIds = new Set<string>();
+  for (const tx of params.transactions) {
+    if (tx.type === 'REVERSAL' && tx.status === 'COMPLETED' && tx.reversed_tx_id) {
+      reversedTxIds.add(tx.reversed_tx_id.trim());
+    }
+  }
+
+  const completed = inRangeTxs.filter(
+    (tx) =>
+      tx.status === 'COMPLETED' &&
+      tx.type !== 'REVERSAL' &&
+      !reversedTxIds.has(tx.tx_id)
+  );
+  const undone = inRangeTxs.filter(
+    (tx) =>
+      tx.status === 'UNDONE' ||
+      (tx.status === 'COMPLETED' && tx.type !== 'REVERSAL' && reversedTxIds.has(tx.tx_id))
+  );
 
   let udhaarIssued = 0;
   let jamaCollected = 0;

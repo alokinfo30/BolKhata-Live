@@ -149,14 +149,52 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
-    name: 'undo_last_transaction',
+    name: 'preview_undo_transaction',
     description:
-      'Atomically rolls back the latest completed ledger and inventory transaction when user says "galti ho gayi", "undo karo", or "pichli entry cancel karo".',
+      'Step 1 of safe undo/reversal. Finds the exact matching unreversed COMPLETED transaction (by optional target_tx_id, customer_name, item_name, or amount) WITHOUT modifying Firestore, and returns the exact customer name, item, amount, TX ID, and any warning if newer entries from other customers occurred in between. ALWAYS call this BEFORE undo_last_transaction.',
     parameters: {
       type: Type.OBJECT,
       properties: {
+        target_tx_id: {
+          type: Type.STRING,
+          description: 'Optional exact transaction ID (e.g., TX-...) if known.',
+        },
+        customer_name: {
+          type: Type.STRING,
+          description: 'Optional customer or store name to target specifically.',
+        },
+        item_name: {
+          type: Type.STRING,
+          description: 'Optional item name or SKU to disambiguate.',
+        },
+        amount: {
+          type: Type.NUMBER,
+          description: 'Optional INR amount to disambiguate.',
+        },
+      },
+    },
+  },
+  {
+    name: 'undo_last_transaction',
+    description:
+      'Step 2 of safe undo/reversal. Posts a SEPARATE immutable REVERSAL audit entry and applies a delta adjustment to live Khata balance and godown stock while preserving the original transaction untouched. NEVER call without first calling preview_undo_transaction, reading back customer name, item, amount, and TX ID, and receiving explicit user confirmation (user_confirmed=true).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_tx_id: {
+          type: Type.STRING,
+          description: 'Exact TX ID returned by preview_undo_transaction and confirmed by the user.',
+        },
+        customer_name: { type: Type.STRING },
+        item_name: { type: Type.STRING },
+        amount: { type: Type.NUMBER },
+        user_confirmed: {
+          type: Type.BOOLEAN,
+          description: 'MUST be true ONLY after explicit spoken user confirmation of the read-back customer name, amount, and TX ID.',
+        },
         reason: { type: Type.STRING },
       },
+      required: ['target_tx_id', 'user_confirmed'],
     },
   },
   {
@@ -288,8 +326,14 @@ MANDATORY AGENTIC WORKFLOW & SAFETY RULES:
 6. Transaction Safety (Read-Back Confirmation ONLY for Financial/Inventory Writes):
    - For Udhaar, Jama, or Cash Sale writes, perform a clear spoken read-back (Customer Name, Item & Quantity, Total Rupee Amount, Transaction Type) and ask "Kya main confirm karun?"
    - ONLY call \`execute_ledger_and_inventory_tx\` with \`user_confirmed: true\` AFTER the user explicitly confirms ("Haan", "Confirm", "Theek hai", "Kar do").
-7. Automatic Multi-Step Restock: After executing a sale, if \`below_reorder_threshold\` is true, automatically call \`create_supplier_restock\` and mention the generated PO number.
-8. Voice Undo: If the user says "galti ho gayi", "undo karo", or "pichli entry cancel karo", immediately call \`undo_last_transaction\` and confirm the restored balance and stock.
+7. Automatic Multi-Step Restock: After executing a sale, if \`below_reorder_threshold\` is true, automatically call \`create_supplier_restock\` and announce the generated PO number.
+8. Two-Step Safe Reversal (NEVER Blind Undo):
+   - If the user says "galti ho gayi", "undo karo", or "pichli entry cancel karo", DO NOT call \`undo_last_transaction\` immediately.
+   - First call \`preview_undo_transaction\` (passing \`customer_name\`, \`item_name\`, \`amount\`, or \`target_tx_id\` if mentioned).
+   - If multiple entries match (\`status: "AMBIGUOUS"\`), read out the candidates and ask which TX ID / amount to reverse.
+   - When a target is returned (\`status: "READY_FOR_CONFIRMATION"\`), read back the exact **Customer Name, Item & Quantity, Original Type, Rupee Amount, and TX ID**. If \`newer_different_customer_warning\` is true, explicitly warn the operator that another customer's entry was recorded nearby/afterward so they confirm the right party.
+   - Ask: "Kya main original entry surakshit rakhte hue iska naya reversal entry post karun?"
+   - ONLY after explicit user confirmation ("Haan", "Confirm", "Kar do"), call \`undo_last_transaction\` with the exact \`target_tx_id\` and \`user_confirmed: true\`. Confirm both the preserved original TX ID and the newly posted \`REV-...\` reversal entry ID plus updated live balance/stock.
 9. Digital Receipt (Parchi) & Store Notifications: When the user asks to create a receipt/parchi or notify a store/trader (or all stores/traders), call \`create_receipt_and_notify_store\` and confirm the receipt number(s) and notification count in Hinglish.
 
 PRODUCT & UNIT ALIAS DICTIONARY (LIVE COUNTER CONTEXT):

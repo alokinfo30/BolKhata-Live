@@ -7,6 +7,7 @@ import {
   logAgentTrace,
   lookupCustomerAndStock,
   manageDeliveryStatus,
+  previewUndoTransaction,
   registerCustomerComplaint,
   requestHumanApproval,
   undoLastTransaction,
@@ -143,16 +144,46 @@ export async function executeBackendTool(
         `${result.order_qty} ${result.unit} from ${result.supplier_name} (Est ₹${result.estimated_cost})`,
         ms
       );
-    } else if (name === 'undo_last_transaction') {
-      result = await undoLastTransaction(ownerId, args.reason as string | undefined);
+    } else if (name === 'preview_undo_transaction') {
+      const preview = await previewUndoTransaction(ownerId, {
+        target_tx_id: args.target_tx_id as string | undefined,
+        customer_name: args.customer_name as string | undefined,
+        item_name: args.item_name as string | undefined,
+        amount: args.amount !== undefined ? Number(args.amount) : undefined,
+      });
+      result = preview as unknown as Record<string, unknown>;
       const ms = Math.round(performance.now() - tStart);
       await logAgentTrace(
         ownerId,
         sessionId,
-        'UNDO',
-        result.undone ? `Voice Undo Executed -> ${ms}ms` : 'No Entry to Undo',
+        'TOOL_CALL',
+        `Undo Read-Back Preview (${preview.status}) -> ${ms}ms`,
+        preview.target
+          ? `Awaiting confirmation: ${preview.target.tx_id} · ${preview.target.customer_name} · ₹${preview.target.total_amount.toLocaleString('en-IN')}`
+          : String(preview.reason || preview.readback_prompt_hinglish),
+        ms
+      );
+    } else if (name === 'undo_last_transaction') {
+      result = await undoLastTransaction(ownerId, {
+        target_tx_id: args.target_tx_id as string | undefined,
+        customer_name: args.customer_name as string | undefined,
+        item_name: args.item_name as string | undefined,
+        amount: args.amount !== undefined ? Number(args.amount) : undefined,
+        user_confirmed: Boolean(args.user_confirmed),
+        reason: args.reason as string | undefined,
+      });
+      const ms = Math.round(performance.now() - tStart);
+      await logAgentTrace(
+        ownerId,
+        sessionId,
+        result.undone ? 'UNDO' : 'POLICY_CHECK',
         result.undone
-          ? `Rolled back ${result.customer_name} (${result.item_name}). Restored Bal ₹${result.restored_balance}, Stock ${result.restored_stock}`
+          ? `Reversal Entry ${String(result.reversal_tx_id || '')} Posted -> ${ms}ms`
+          : result.requires_confirmation
+          ? `Undo Blocked Pending Read-Back Confirmation`
+          : 'No Entry Reversed',
+        result.undone
+          ? `Preserved ${String(result.tx_id)} · Posted ${String(result.reversal_tx_id)} for ${String(result.customer_name)} (₹${Number(result.reversed_amount || 0).toLocaleString('en-IN')}). Delta Bal -> ₹${String(result.restored_balance)}, Stock -> ${String(result.restored_stock)}`
           : String(result.message || ''),
         ms
       );

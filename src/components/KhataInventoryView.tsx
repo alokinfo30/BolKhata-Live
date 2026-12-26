@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   BellRing,
   Check,
   Download,
   ExternalLink,
   FileText,
   MessageSquare,
+  RotateCcw,
   Search,
   Send,
   Upload,
@@ -31,6 +33,11 @@ import type {
   RestockOrder,
   StoreNotification,
 } from '../types';
+import {
+  getReversedTransactionIds,
+  previewReversalTarget,
+  type ReversalPreviewResult,
+} from '../utils/transactionReversal';
 
 interface KhataInventoryViewProps {
   customers: Customer[];
@@ -51,6 +58,8 @@ interface KhataInventoryViewProps {
     transactionId?: string;
   }) => void;
   onMarkNotificationDelivered: (notificationId: string) => Promise<void>;
+  onConfirmReversal: (targetTxId: string, reason?: string) => Promise<void>;
+  undoBusy: boolean;
 }
 
 function formatInr(amount: number): string {
@@ -72,14 +81,19 @@ export const KhataInventoryView: React.FC<KhataInventoryViewProps> = ({
   onImportInventory,
   onOpenReceiptModal,
   onMarkNotificationDelivered,
+  onConfirmReversal,
+  undoBusy,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const [txFilter, setTxFilter] = useState<'ALL' | 'UDHAAR' | 'JAMA' | 'UNDONE'>('ALL');
+  const [txFilter, setTxFilter] = useState<'ALL' | 'UDHAAR' | 'JAMA' | 'REVERSAL' | 'UNDONE'>('ALL');
   const [jamaCustomer, setJamaCustomer] = useState<Customer | null>(null);
   const [jamaAmount, setJamaAmount] = useState('');
   const [jamaBusy, setJamaBusy] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [reversalPreview, setReversalPreview] = useState<ReversalPreviewResult | null>(null);
+
+  const reversedTxIds = getReversedTransactionIds(transactions);
 
   const q = searchQuery.trim().toLowerCase();
 
@@ -104,14 +118,16 @@ export const KhataInventoryView: React.FC<KhataInventoryViewProps> = ({
   });
 
   const filteredTransactions = transactions.filter((t) => {
-    if (txFilter === 'UNDONE' && t.status !== 'UNDONE') return false;
+    if (txFilter === 'UNDONE' && t.status !== 'UNDONE' && !reversedTxIds.has(t.tx_id)) return false;
+    if (txFilter === 'REVERSAL' && t.type !== 'REVERSAL') return false;
     if (txFilter === 'UDHAAR' && t.type !== 'UDHAAR') return false;
     if (txFilter === 'JAMA' && t.type !== 'JAMA') return false;
     if (!q) return true;
     return (
       t.customer_name.toLowerCase().includes(q) ||
       t.item_name.toLowerCase().includes(q) ||
-      t.tx_id.toLowerCase().includes(q)
+      t.tx_id.toLowerCase().includes(q) ||
+      (t.reversed_tx_id && t.reversed_tx_id.toLowerCase().includes(q))
     );
   });
 
@@ -156,7 +172,7 @@ export const KhataInventoryView: React.FC<KhataInventoryViewProps> = ({
 
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-            {(['ALL', 'UDHAAR', 'JAMA', 'UNDONE'] as const).map((tab) => (
+            {(['ALL', 'UDHAAR', 'JAMA', 'REVERSAL', 'UNDONE'] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
@@ -167,7 +183,7 @@ export const KhataInventoryView: React.FC<KhataInventoryViewProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {tab === 'ALL' ? 'All Entries' : tab}
+                {tab === 'ALL' ? 'All Entries' : tab === 'UNDONE' ? 'Reversed' : tab}
               </button>
             ))}
           </div>
@@ -531,13 +547,69 @@ export const KhataInventoryView: React.FC<KhataInventoryViewProps> = ({
       {/* Full Transaction Audit Log */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-          <h2 className="font-display text-base font-semibold text-slate-900">
-            Transaction Audit Ledger
-          </h2>
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Transaction Audit Ledger
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Immutable ledger — reversals are posted as separate entries so original transactions remain preserved
+            </p>
+          </div>
           <span className="font-mono text-xs text-slate-500 tabular-nums">
             {filteredTransactions.length} records
           </span>
         </div>
+
+        {reversalPreview && reversalPreview.target && (
+          <div className="px-6 py-4 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-4 text-xs text-amber-950">
+            <div className="space-y-1 max-w-2xl">
+              <div className="font-semibold flex items-center gap-1.5 text-amber-900">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                Confirm Reversal Read-Back — Original entry {reversalPreview.target.tx_id} stays untouched
+              </div>
+              <p>
+                <strong>{reversalPreview.target.customer_name}</strong> ·{' '}
+                {reversalPreview.target.qty > 0
+                  ? `${reversalPreview.target.qty} ${reversalPreview.target.unit} ${reversalPreview.target.item_name}`
+                  : reversalPreview.target.item_name}{' '}
+                ({reversalPreview.target.type}) ·{' '}
+                <strong className="font-mono tabular-nums">
+                  {formatInr(reversalPreview.target.total_amount)}
+                </strong>
+              </p>
+              {reversalPreview.newer_different_customer_warning && (
+                <p className="text-red-800 font-medium">
+                  Other customer entries ({reversalPreview.newer_customer_names.join(', ')}) occurred nearby/afterward — only TX {reversalPreview.target.tx_id} will receive a delta reversal.
+                </p>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={undoBusy}
+                onClick={async () => {
+                  await onConfirmReversal(
+                    reversalPreview.target!.tx_id,
+                    'Confirmed from Khata Transaction Audit Ledger'
+                  );
+                  setReversalPreview(null);
+                }}
+                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-amber-700 rounded-md hover:bg-amber-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                {undoBusy ? 'Posting...' : 'Confirm & Post Reversal'}
+              </button>
+              <button
+                type="button"
+                disabled={undoBusy}
+                onClick={() => setReversalPreview(null)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-sm">
             <thead>
@@ -547,7 +619,7 @@ export const KhataInventoryView: React.FC<KhataInventoryViewProps> = ({
                 <th className="py-2.5 px-4">Item & Qty</th>
                 <th className="py-2.5 px-4">Type / Status</th>
                 <th className="py-2.5 px-4 text-right">Amount</th>
-                <th className="py-2.5 px-6 text-right">Receipt</th>
+                <th className="py-2.5 px-6 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -558,44 +630,85 @@ export const KhataInventoryView: React.FC<KhataInventoryViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredTransactions.map((tx) => (
-                  <tr
-                    key={tx.id}
-                    className={`hover:bg-slate-50/70 ${
-                      tx.status === 'UNDONE' ? 'opacity-50 line-through' : ''
-                    }`}
-                  >
-                    <td className="py-3 px-6 font-mono text-xs text-slate-600">{tx.tx_id}</td>
-                    <td className="py-3 px-4 font-medium text-slate-900">{tx.customer_name}</td>
-                    <td className="py-3 px-4 text-slate-700">
-                      {tx.qty > 0 ? `${tx.qty} ${tx.unit} ${tx.item_name}` : tx.item_name}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-slate-600">
-                      {tx.type} <span aria-hidden="true">·</span> {tx.status}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono font-semibold text-slate-900 tabular-nums">
-                      {formatInr(tx.total_amount)}
-                    </td>
-                    <td className="py-3 px-6 text-right">
-                      {tx.status === 'COMPLETED' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenReceiptModal({
-                              mode: 'single',
-                              customerId: tx.customer_id,
-                              transactionId: tx.id,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 whitespace-nowrap"
-                        >
-                          <FileText className="w-3 h-3" />
-                          Parchi
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))
+                filteredTransactions.map((tx) => {
+                  const isReversal = tx.type === 'REVERSAL';
+                  const isReversedOriginal = reversedTxIds.has(tx.tx_id);
+                  const isEligible =
+                    tx.status === 'COMPLETED' && !isReversal && !isReversedOriginal;
+                  return (
+                    <tr
+                      key={tx.id}
+                      className={`hover:bg-slate-50/70 ${
+                        tx.status === 'UNDONE'
+                          ? 'opacity-50 line-through'
+                          : isReversal
+                          ? 'bg-amber-50/40'
+                          : ''
+                      }`}
+                    >
+                      <td className="py-3 px-6 font-mono text-xs text-slate-600">
+                        <div>{tx.tx_id}</div>
+                        {isReversal && tx.reversed_tx_id && (
+                          <div className="text-[10px] text-amber-800">
+                            offsets {tx.reversed_tx_id}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 font-medium text-slate-900">{tx.customer_name}</td>
+                      <td className="py-3 px-4 text-slate-700">
+                        {tx.qty > 0 ? `${tx.qty} ${tx.unit} ${tx.item_name}` : tx.item_name}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-600">
+                        <span className={isReversal ? 'font-semibold text-amber-800' : ''}>
+                          {tx.type}
+                        </span>{' '}
+                        <span aria-hidden="true">·</span>{' '}
+                        {isReversedOriginal ? 'REVERSED (PRESERVED)' : tx.status}
+                      </td>
+                      <td
+                        className={`py-3 px-4 text-right font-mono font-semibold tabular-nums ${
+                          isReversal ? 'text-amber-800' : 'text-slate-900'
+                        }`}
+                      >
+                        {isReversal ? '−' : ''}
+                        {formatInr(tx.total_amount)}
+                      </td>
+                      <td className="py-3 px-6 text-right">
+                        {isEligible && (
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              disabled={undoBusy}
+                              onClick={() =>
+                                setReversalPreview(
+                                  previewReversalTarget(transactions, { target_tx_id: tx.tx_id })
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              Reverse
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenReceiptModal({
+                                  mode: 'single',
+                                  customerId: tx.customer_id,
+                                  transactionId: tx.id,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 whitespace-nowrap"
+                            >
+                              <FileText className="w-3 h-3" />
+                              Parchi
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

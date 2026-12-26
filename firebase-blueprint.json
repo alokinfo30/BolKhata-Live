@@ -169,7 +169,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["UDHAAR", "JAMA", "CASH_SALE"]
+          "enum": ["UDHAAR", "JAMA", "CASH_SALE", "REVERSAL"]
         },
         "status": {
           "type": "string",
@@ -184,6 +184,15 @@
         "note": {
           "type": "string",
           "maxLength": 300
+        },
+        "reversed_tx_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reversed_tx_type": {
+          "type": "string",
+          "enum": ["UDHAAR", "JAMA", "CASH_SALE"]
         },
         "createdAt": {
           "type": "string",
